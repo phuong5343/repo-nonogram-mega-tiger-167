@@ -1,0 +1,329 @@
+// Nonogram solver for make.fun nonogram-solver-01-run-20261202.
+// Exact DP line solving + propagation fixpoint + failed-literal /
+// consensus probing + deterministic DFS. Fully deterministic: no
+// Date, no Math.random, no wall clock; work is bounded by counted
+// solver steps scaled by puzzle area, so output is byte-identical
+// across runs. If the step budget exhausts, the partial grid is
+// emitted so the instance stays answered.
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+// Grid cell: -1 unknown, 0 empty, 1 filled.
+type Grid = Int8Array[];
+
+// Work budget for the current puzzle, counted in solver steps.
+let budget = 0;
+function spend(n: number): boolean {
+  budget -= n;
+  return budget > 0;
+}
+
+// ---------- exact line solver (DP over placement states) ----------
+// A state is (blocksPlaced, nextFreeCell). Forward reachability from
+// (0,0) and backward reachability to any accepting state give, for
+// every cell, whether it can be filled / empty in some completion.
+// Results are memoised on (clue, known pattern).
+const lineCache = new Map<string, { ok: boolean; forced: Int8Array }>();
+
+function solveLine(clue: number[], known: Int8Array): { ok: boolean; forced: Int8Array } {
+  const n = known.length;
+  let key = clue.join(",");
+  key += "|";
+  for (let i = 0; i < n; i++) key += known[i] < 0 ? "?" : known[i] ? "#" : ".";
+  const hit = lineCache.get(key);
+  if (hit) {
+    spend(1);
+    return hit;
+  }
+  spend(40);
+  const m = clue.length;
+  // fwd[j][pos] / bwd[j][pos]: Uint8Array rows of length n+1.
+  const fwd: Uint8Array[] = [];
+  const bwd: Uint8Array[] = [];
+  for (let j = 0; j <= m; j++) {
+    fwd.push(new Uint8Array(n + 1));
+    bwd.push(new Uint8Array(n + 1));
+  }
+  fwd[0][0] = 1;
+  for (let j = 0; j <= m; j++) {
+    for (let pos = 0; pos <= n; pos++) {
+      if (!fwd[j][pos]) continue;
+      // Skip cell pos (leave it empty).
+      if (pos < n && known[pos] !== 1) fwd[j][pos + 1] = 1;
+      // Place block j starting at pos.
+      if (j < m) {
+        const len = clue[j];
+        const end = pos + len;
+        if (end <= n) {
+          let okFill = true;
+          for (let k = pos; k < end; k++) if (known[k] === 0) { okFill = false; break; }
+          if (okFill) {
+            if (end === n) fwd[j + 1][end] = 1;
+            else if (known[end] !== 1) fwd[j + 1][end + 1] = 1;
+          }
+        }
+      }
+    }
+  }
+  // Accepting: all blocks placed and the tail can stay empty.
+  for (let pos = 0; pos <= n; pos++) {
+    let tailOk = true;
+    for (let k = pos; k < n; k++) if (known[k] === 1) { tailOk = false; break; }
+    if (tailOk) bwd[m][pos] = 1;
+  }
+  for (let j = m; j >= 0; j--) {
+    for (let pos = n; pos >= 0; pos--) {
+      if (j === m) continue;
+      if (bwd[j][pos]) continue;
+      // Skip transition (j,pos) -> (j,pos+1).
+      if (pos < n && known[pos] !== 1 && bwd[j][pos + 1]) { bwd[j][pos] = 1; continue; }
+      // Place transition (j,pos) -> (j+1, end or end+1).
+      const len = clue[j];
+      const end = pos + len;
+      if (end <= n) {
+        let okFill = true;
+        for (let k = pos; k < end; k++) if (known[k] === 0) { okFill = false; break; }
+        if (okFill) {
+          if (end === n && bwd[j + 1][end]) bwd[j][pos] = 1;
+          else if (end < n && known[end] !== 1 && bwd[j + 1][end + 1]) bwd[j][pos] = 1;
+        }
+      }
+    }
+  }
+  const forced = new Int8Array(n);
+  forced.fill(-1);
+  const result = { ok: !!bwd[0][0], forced };
+  if (!result.ok) {
+    lineCache.set(key, result);
+    return result;
+  }
+  for (let i = 0; i < n; i++) {
+    let canFill = false;
+    let canEmpty = false;
+    // Empty via a skip transition at i.
+    for (let j = 0; j <= m; j++) {
+      if (fwd[j][i] && bwd[j][i + 1] && known[i] !== 1) { canEmpty = true; break; }
+    }
+    // Filled via a place transition covering i.
+    for (let j = 0; j < m; j++) {
+      const len = clue[j];
+      for (let s = i - len + 1; s <= i; s++) {
+        if (s < 0) continue;
+        const end = s + len;
+        if (end > n) continue;
+        const nxt = end === n ? end : end + 1;
+        if (end < n && known[end] === 1) continue;
+        if (!fwd[j][s] || !bwd[j + 1][nxt]) continue;
+        let okFill = true;
+        for (let k = s; k < end; k++) if (known[k] === 0) { okFill = false; break; }
+        if (okFill) { canFill = true; break; }
+      }
+      if (canFill) break;
+    }
+    if (canFill && !canEmpty) forced[i] = 1;
+    else if (!canFill && canEmpty) forced[i] = 0;
+  }
+  lineCache.set(key, result);
+  return result;
+}
+
+// ---------- grid helpers ----------
+function cloneGrid(g: Grid): Grid {
+  return g.map((row) => Int8Array.from(row));
+}
+function isComplete(g: Grid): boolean {
+  for (const row of g) for (let i = 0; i < row.length; i++) if (row[i] < 0) return false;
+  return true;
+}
+function countUnknown(g: Grid): number {
+  let c = 0;
+  for (const row of g) for (let i = 0; i < row.length; i++) if (row[i] < 0) c++;
+  return c;
+}
+
+// Propagate all rows and columns to a fixpoint. Returns false on
+// contradiction. Mutates the grid.
+function propagate(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][]): boolean {
+  let changed = true;
+  while (changed) {
+    if (budget <= 0) return true;
+    changed = false;
+    for (let r = 0; r < H; r++) {
+      const res = solveLine(rowClues[r], g[r]);
+      if (!res.ok) return false;
+      for (let c = 0; c < W; c++) {
+        if (res.forced[c] >= 0 && g[r][c] < 0) { g[r][c] = res.forced[c]; changed = true; }
+      }
+    }
+    const col = new Int8Array(H);
+    for (let c = 0; c < W; c++) {
+      for (let r = 0; r < H; r++) col[r] = g[r][c];
+      const res = solveLine(colClues[c], col);
+      if (!res.ok) return false;
+      for (let r = 0; r < H; r++) {
+        if (res.forced[r] >= 0 && g[r][c] < 0) { g[r][c] = res.forced[r]; changed = true; }
+      }
+    }
+  }
+  return true;
+}
+
+// ---------- probing: failed-literal + consensus ----------
+// For one unknown cell, run propagation under both trial values.
+// One side contradicting forces the other value; both sides
+// agreeing on any other cell adopts that value. Returns false on
+// contradiction. Mutates the grid when a deduction is made.
+function probeRound(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][]): boolean {
+  // Candidate cells in deterministic row-major order. At most 120
+  // fruitless probes per round: probing must not burn the whole
+  // step budget before DFS gets a chance, and a round that adopts
+  // something restarts from the top anyway.
+  let probed = 0;
+  for (let r = 0; r < H; r++) {
+    for (let c = 0; c < W; c++) {
+      if (g[r][c] >= 0) continue;
+      if (budget <= 0 || probed >= 120) return true;
+      probed++;
+      const results: (Grid | null)[] = [];
+      let contradiction = -1;
+      for (let v = 0; v <= 1; v++) {
+        if (budget <= 0) return true;
+        spend(200);
+        const trial = cloneGrid(g);
+        trial[r][c] = v;
+        if (!propagate(trial, W, H, rowClues, colClues)) {
+          contradiction = v;
+          results.push(null);
+        } else {
+          results.push(trial);
+        }
+      }
+      if (contradiction >= 0) {
+        // Failed literal: the other value is forced.
+        g[r][c] = 1 - contradiction;
+        return true;
+      }
+      // Consensus: cells where both trials agree and differ from g.
+      const a = results[0] as Grid;
+      const b = results[1] as Grid;
+      let adopted = false;
+      for (let rr = 0; rr < H; rr++) {
+        for (let cc = 0; cc < W; cc++) {
+          if (g[rr][cc] < 0 && a[rr][cc] >= 0 && a[rr][cc] === b[rr][cc]) {
+            g[rr][cc] = a[rr][cc];
+            adopted = true;
+          }
+        }
+      }
+      if (adopted) return true;
+    }
+  }
+  return true;
+}
+
+function probeFixpoint(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][]): boolean {
+  for (;;) {
+    const before = countUnknown(g);
+    if (!probeRound(g, W, H, rowClues, colClues)) return false;
+    if (!propagate(g, W, H, rowClues, colClues)) return false;
+    if (countUnknown(g) >= before) return true;
+    if (budget <= 0) return true;
+  }
+}
+
+// ---------- DFS ----------
+// Branch on an unknown cell of the most-constrained line (fewest
+// unknowns), filled first, with propagation after each guess.
+let dfsNodes = 0;
+let dfsNodeCap = 0;
+
+function pickCell(g: Grid, W: number, H: number): [number, number] {
+  let bestR = -1;
+  let bestC = -1;
+  let bestScore = 1e9;
+  for (let r = 0; r < H; r++) {
+    let unk = 0;
+    let firstC = -1;
+    for (let c = 0; c < W; c++) if (g[r][c] < 0) { unk++; if (firstC < 0) firstC = c; }
+    if (unk > 0 && unk < bestScore) { bestScore = unk; bestR = r; bestC = firstC; }
+  }
+  for (let c = 0; c < W; c++) {
+    let unk = 0;
+    let firstR = -1;
+    for (let r = 0; r < H; r++) if (g[r][c] < 0) { unk++; if (firstR < 0) firstR = r; }
+    if (unk > 0 && unk < bestScore) { bestScore = unk; bestR = firstR; bestC = c; }
+  }
+  return [bestR, bestC];
+}
+
+function dfs(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][]): boolean {
+  if (budget <= 0 || dfsNodes >= dfsNodeCap) return false;
+  dfsNodes++;
+  spend(100);
+  if (!propagate(g, W, H, rowClues, colClues)) return false;
+  if (isComplete(g)) return true;
+  const [r, c] = pickCell(g, W, H);
+  if (r < 0) return true;
+  for (let v = 1; v >= 0; v--) {
+    if (budget <= 0 || dfsNodes >= dfsNodeCap) return false;
+    const trial = cloneGrid(g);
+    trial[r][c] = v;
+    if (dfs(trial, W, H, rowClues, colClues)) {
+      for (let rr = 0; rr < H; rr++) g[rr].set(trial[rr]);
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------- solve one puzzle ----------
+function solvePuzzle(text: string): string {
+  const lines = text.split(/\r?\n/).map((s) => s.trim()).filter((s) => s.length > 0);
+  const [W, H] = lines[0].split(/\s+/).map(Number);
+  const rowClues: number[][] = [];
+  const colClues: number[][] = [];
+  for (let r = 0; r < H; r++) {
+    const nums = lines[1 + r].split(/\s+/).map(Number);
+    rowClues.push(nums.length === 1 && nums[0] === 0 ? [] : nums);
+  }
+  for (let c = 0; c < W; c++) {
+    const nums = lines[1 + H + c].split(/\s+/).map(Number);
+    colClues.push(nums.length === 1 && nums[0] === 0 ? [] : nums);
+  }
+  const area = W * H;
+  budget = 500000 + area * 120;
+  dfsNodeCap = 1500 + area;
+  const g: Grid = [];
+  for (let r = 0; r < H; r++) {
+    const row = new Int8Array(W);
+    row.fill(-1);
+    g.push(row);
+  }
+  propagate(g, W, H, rowClues, colClues);
+  probeFixpoint(g, W, H, rowClues, colClues);
+  if (!isComplete(g)) dfs(g, W, H, rowClues, colClues);
+  const out: string[] = [];
+  for (let r = 0; r < H; r++) {
+    let s = "";
+    for (let c = 0; c < W; c++) s += g[r][c] === 1 ? "#" : ".";
+    out.push(s);
+  }
+  return out.join("\n") + "\n";
+}
+
+function main(): void {
+  const inputDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  const ids = fs.readdirSync(inputDir).filter((d) => {
+    try { return fs.statSync(path.join(inputDir, d)).isDirectory(); } catch { return false; }
+  }).sort();
+  for (const id of ids) {
+    const text = fs.readFileSync(path.join(inputDir, id, "puzzle.txt"), "utf8");
+    const solution = solvePuzzle(text);
+    const outDir = path.join(outputDir, id);
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, "solution.txt"), solution, "utf8");
+  }
+}
+
+main();
