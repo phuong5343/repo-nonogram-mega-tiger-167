@@ -104,6 +104,18 @@ function solveLine(clue: number[], known: Int8Array): { ok: boolean; forced: Int
     for (let j = 0; j <= m; j++) {
       if (fwd[j][i] && bwd[j][i + 1] && known[i] !== 1) { canEmpty = true; break; }
     }
+    // Empty as the mandatory gap cell right after a placed block.
+    if (!canEmpty) {
+      for (let j = 0; j < m; j++) {
+        const len = clue[j];
+        const s = i - len;
+        if (s < 0 || known[i] === 1) continue;
+        if (!fwd[j][s] || !bwd[j + 1][i + 1]) continue;
+        let okFill = true;
+        for (let k = s; k < i; k++) if (known[k] === 0) { okFill = false; break; }
+        if (okFill) { canEmpty = true; break; }
+      }
+    }
     // Filled via a place transition covering i.
     for (let j = 0; j < m; j++) {
       const len = clue[j];
