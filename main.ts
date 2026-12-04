@@ -161,7 +161,7 @@ function enumPlacements(clue: number[], known: Int8Array, cap: number): { list: 
   let steps = 0;
   const cur = new Int8Array(n);
   function rec(j: number, pos: number): void {
-    if (over || ++steps > 20000) { over = true; return; }
+    if (over || ++steps > 3000) { over = true; return; }
     spend(1);
     if (list.length >= cap) { over = true; return; }
     if (j === m) {
@@ -358,7 +358,7 @@ function placementProbeRound(g: Grid, W: number, H: number, rowClues: number[][]
     if (unk > 0) lines.push({ isRow: false, idx: c, unk });
   }
   lines.sort((a, b) => a.unk - b.unk);
-  const scan = limitLines > 0 ? lines.slice(0, limitLines) : lines;
+  const scan = lines.slice(0, limitLines > 0 ? limitLines : 30);
   for (const ln of scan) {
     if (budget <= probeFloor) return true;
     let known: Int8Array;
