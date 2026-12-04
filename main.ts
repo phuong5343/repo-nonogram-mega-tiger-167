@@ -13,6 +13,9 @@ type Grid = Int8Array[];
 
 // Work budget for the current puzzle, counted in solver steps.
 let budget = 0;
+// Probing stops when the budget falls to this floor (0 = no floor).
+// DFS sets it so one node cannot spend the whole puzzle budget.
+let probeFloor = 0;
 function spend(n: number): boolean {
   budget -= n;
   return budget > 0;
@@ -139,6 +142,90 @@ function solveLine(clue: number[], known: Int8Array): { ok: boolean; forced: Int
   return result;
 }
 
+// ---------- placement enumeration (for branching) ----------
+// All completions of one line consistent with its known cells, up
+// to `cap` of them; `over` is true when more than `cap` exist.
+// Memoised on the same key as solveLine.
+const placementCache = new Map<string, { list: Int8Array[]; over: boolean }>();
+
+function enumPlacements(clue: number[], known: Int8Array, cap: number): { list: Int8Array[]; over: boolean } {
+  const n = known.length;
+  let key = clue.join(",");
+  key += "|";
+  for (let i = 0; i < n; i++) key += known[i] < 0 ? "?" : known[i] ? "#" : ".";
+  const hit = placementCache.get(key);
+  if (hit) return hit;
+  const m = clue.length;
+  const list: Int8Array[] = [];
+  let over = false;
+  let steps = 0;
+  const cur = new Int8Array(n);
+  function rec(j: number, pos: number): void {
+    if (over || ++steps > 20000) { over = true; return; }
+    spend(1);
+    if (list.length >= cap) { over = true; return; }
+    if (j === m) {
+      for (let k = pos; k < n; k++) { if (known[k] === 1) return; cur[k] = 0; }
+      list.push(Int8Array.from(cur));
+      return;
+    }
+    if (pos < n && known[pos] !== 1) { cur[pos] = 0; rec(j, pos + 1); }
+    const len = clue[j];
+    const end = pos + len;
+    if (end <= n) {
+      let ok = true;
+      for (let k = pos; k < end; k++) if (known[k] === 0) { ok = false; break; }
+      if (ok && (end === n || known[end] !== 1)) {
+        for (let k = pos; k < end; k++) cur[k] = 1;
+        if (end < n) cur[end] = 0;
+        rec(j + 1, end === n ? end : end + 1);
+      }
+    }
+  }
+  rec(0, 0);
+  const res = { list, over };
+  placementCache.set(key, res);
+  return res;
+}
+
+// Pick the branch line: among the lines with the fewest unknowns,
+// the one with the fewest placements (at least 2, at most 48).
+// Returns null when no line is branchable that way.
+function chooseBranchLine(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][]): { isRow: boolean; idx: number; placements: Int8Array[] } | null {
+  const cands: { isRow: boolean; idx: number; unk: number }[] = [];
+  for (let r = 0; r < H; r++) {
+    let unk = 0;
+    for (let c = 0; c < W; c++) if (g[r][c] < 0) unk++;
+    if (unk > 0) cands.push({ isRow: true, idx: r, unk });
+  }
+  const col = new Int8Array(H);
+  for (let c = 0; c < W; c++) {
+    let unk = 0;
+    for (let r = 0; r < H; r++) if (g[r][c] < 0) unk++;
+    if (unk > 0) cands.push({ isRow: false, idx: c, unk });
+  }
+  cands.sort((a, b) => a.unk - b.unk);
+  let best: { isRow: boolean; idx: number; placements: Int8Array[] } | null = null;
+  for (let i = 0; i < cands.length && i < 12; i++) {
+    if (budget <= 0) break;
+    const cd = cands[i];
+    let known: Int8Array;
+    let clue: number[];
+    if (cd.isRow) { known = g[cd.idx]; clue = rowClues[cd.idx]; }
+    else {
+      for (let r = 0; r < H; r++) col[r] = g[r][cd.idx];
+      known = col; clue = colClues[cd.idx];
+    }
+    const res = enumPlacements(clue, known, 48);
+    if (res.over || res.list.length < 2) continue;
+    if (!best || res.list.length < best.placements.length) {
+      best = { isRow: cd.isRow, idx: cd.idx, placements: res.list };
+      if (best.placements.length === 2) break;
+    }
+  }
+  return best;
+}
+
 // ---------- grid helpers ----------
 function cloneGrid(g: Grid): Grid {
   return g.map((row) => Int8Array.from(row));
@@ -153,27 +240,46 @@ function countUnknown(g: Grid): number {
   return c;
 }
 
-// Propagate all rows and columns to a fixpoint. Returns false on
+// Propagate all rows and columns to a fixpoint. Work-queue based:
+// only lines touched by a newly forced cell are re-solved, so a
+// trial propagation (probing / DFS) touches a small neighbourhood
+// instead of re-sweeping the whole grid. Returns false on
 // contradiction. Mutates the grid.
-function propagate(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][]): boolean {
-  let changed = true;
-  while (changed) {
+function propagate(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][], initRows?: number[], initCols?: number[]): boolean {
+  const rowDirty = new Uint8Array(H);
+  const colDirty = new Uint8Array(W);
+  const rowQ: number[] = [];
+  const colQ: number[] = [];
+  const seedRows = initRows ?? Array.from({ length: H }, (_, i) => i);
+  const seedCols = initCols ?? Array.from({ length: W }, (_, i) => i);
+  for (const r of seedRows) { rowDirty[r] = 1; rowQ.push(r); }
+  for (const c of seedCols) { colDirty[c] = 1; colQ.push(c); }
+  const col = new Int8Array(H);
+  while (rowQ.length > 0 || colQ.length > 0) {
     if (budget <= 0) return true;
-    changed = false;
-    for (let r = 0; r < H; r++) {
+    while (rowQ.length > 0) {
+      const r = rowQ.pop() as number;
+      rowDirty[r] = 0;
       const res = solveLine(rowClues[r], g[r]);
       if (!res.ok) return false;
       for (let c = 0; c < W; c++) {
-        if (res.forced[c] >= 0 && g[r][c] < 0) { g[r][c] = res.forced[c]; changed = true; }
+        if (res.forced[c] >= 0 && g[r][c] < 0) {
+          g[r][c] = res.forced[c];
+          if (!colDirty[c]) { colDirty[c] = 1; colQ.push(c); }
+        }
       }
     }
-    const col = new Int8Array(H);
-    for (let c = 0; c < W; c++) {
+    while (colQ.length > 0) {
+      const c = colQ.pop() as number;
+      colDirty[c] = 0;
       for (let r = 0; r < H; r++) col[r] = g[r][c];
       const res = solveLine(colClues[c], col);
       if (!res.ok) return false;
       for (let r = 0; r < H; r++) {
-        if (res.forced[r] >= 0 && g[r][c] < 0) { g[r][c] = res.forced[r]; changed = true; }
+        if (res.forced[r] >= 0 && g[r][c] < 0) {
+          g[r][c] = res.forced[r];
+          if (!rowDirty[r]) { rowDirty[r] = 1; rowQ.push(r); }
+        }
       }
     }
   }
@@ -194,16 +300,16 @@ function probeRound(g: Grid, W: number, H: number, rowClues: number[][], colClue
   for (let r = 0; r < H; r++) {
     for (let c = 0; c < W; c++) {
       if (g[r][c] >= 0) continue;
-      if (budget <= 0 || probed >= 120) return true;
+      if (budget <= probeFloor || probed >= 120) return true;
       probed++;
       const results: (Grid | null)[] = [];
       let contradiction = -1;
       for (let v = 0; v <= 1; v++) {
-        if (budget <= 0) return true;
+        if (budget <= probeFloor) return true;
         spend(200);
         const trial = cloneGrid(g);
         trial[r][c] = v;
-        if (!propagate(trial, W, H, rowClues, colClues)) {
+        if (!propagate(trial, W, H, rowClues, colClues, [r], [c])) {
           contradiction = v;
           results.push(null);
         } else {
@@ -233,13 +339,79 @@ function probeRound(g: Grid, W: number, H: number, rowClues: number[][], colClue
   return true;
 }
 
+// ---------- line-placement probing ----------
+// For a line with few placements, try each one: propagate under it.
+// Placements that contradict are dead; if one survives, apply it;
+// otherwise adopt every cell all surviving trials agree on.
+// Returns false on contradiction.
+function placementProbeRound(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][], limitLines = 0): boolean {
+  const lines: { isRow: boolean; idx: number; unk: number }[] = [];
+  for (let r = 0; r < H; r++) {
+    let unk = 0;
+    for (let c = 0; c < W; c++) if (g[r][c] < 0) unk++;
+    if (unk > 0) lines.push({ isRow: true, idx: r, unk });
+  }
+  const col = new Int8Array(H);
+  for (let c = 0; c < W; c++) {
+    let unk = 0;
+    for (let r = 0; r < H; r++) if (g[r][c] < 0) unk++;
+    if (unk > 0) lines.push({ isRow: false, idx: c, unk });
+  }
+  lines.sort((a, b) => a.unk - b.unk);
+  const scan = limitLines > 0 ? lines.slice(0, limitLines) : lines;
+  for (const ln of scan) {
+    if (budget <= probeFloor) return true;
+    let known: Int8Array;
+    let clue: number[];
+    if (ln.isRow) { known = g[ln.idx]; clue = rowClues[ln.idx]; }
+    else {
+      for (let r = 0; r < H; r++) col[r] = g[r][ln.idx];
+      known = col; clue = colClues[ln.idx];
+    }
+    const res = enumPlacements(clue, known, 9);
+    if (res.over || res.list.length < 2) continue;
+    const trials: Grid[] = [];
+    for (const pl of res.list) {
+      if (budget <= probeFloor) return true;
+      spend(300);
+      const trial = cloneGrid(g);
+      if (ln.isRow) {
+        for (let c = 0; c < W; c++) trial[ln.idx][c] = pl[c];
+      } else {
+        for (let r = 0; r < H; r++) trial[r][ln.idx] = pl[r];
+      }
+      const ok = propagate(trial, W, H, rowClues, colClues, ln.isRow ? [ln.idx] : undefined, ln.isRow ? undefined : [ln.idx]);
+      if (ok) trials.push(trial);
+    }
+    if (trials.length === 0) return false;
+    if (trials.length === 1) {
+      for (let r = 0; r < H; r++) g[r].set(trials[0][r]);
+      return true;
+    }
+    let adopted = false;
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) {
+        if (g[r][c] >= 0) continue;
+        const v = trials[0][r][c];
+        if (v < 0) continue;
+        let agree = true;
+        for (let t = 1; t < trials.length; t++) if (trials[t][r][c] !== v) { agree = false; break; }
+        if (agree) { g[r][c] = v; adopted = true; }
+      }
+    }
+    if (adopted) return true;
+  }
+  return true;
+}
+
 function probeFixpoint(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][]): boolean {
   for (;;) {
     const before = countUnknown(g);
+    if (!placementProbeRound(g, W, H, rowClues, colClues)) return false;
     if (!probeRound(g, W, H, rowClues, colClues)) return false;
     if (!propagate(g, W, H, rowClues, colClues)) return false;
     if (countUnknown(g) >= before) return true;
-    if (budget <= 0) return true;
+    if (budget <= probeFloor) return true;
   }
 }
 
@@ -268,19 +440,50 @@ function pickCell(g: Grid, W: number, H: number): [number, number] {
   return [bestR, bestC];
 }
 
-function dfs(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][]): boolean {
+function dfs(g: Grid, W: number, H: number, rowClues: number[][], colClues: number[][], seedRows?: number[], seedCols?: number[]): boolean {
   if (budget <= 0 || dfsNodes >= dfsNodeCap) return false;
   dfsNodes++;
   spend(100);
+  if (!propagate(g, W, H, rowClues, colClues, seedRows, seedCols)) return false;
+  if (isComplete(g)) return true;
+  // Probe at this node, with a per-node floor: a guess above may
+  // have tightened the grid enough for probing to cascade. One
+  // probeFixpoint per node; the next level probes again.
+  const savedFloor = probeFloor;
+  probeFloor = Math.max(0, budget - 200000);
+  const probeOk = probeFixpoint(g, W, H, rowClues, colClues);
+  probeFloor = savedFloor;
+  if (!probeOk) return false;
   if (!propagate(g, W, H, rowClues, colClues)) return false;
   if (isComplete(g)) return true;
+  // Branch on a whole line placement first: far stronger than a
+  // single cell when propagation alone is weak.
+  const branch = chooseBranchLine(g, W, H, rowClues, colClues);
+  if (branch) {
+    for (const pl of branch.placements) {
+      if (budget <= 0 || dfsNodes >= dfsNodeCap) return false;
+      const trial = cloneGrid(g);
+      if (branch.isRow) {
+        for (let c = 0; c < W; c++) trial[branch.idx][c] = pl[c];
+      } else {
+        for (let r = 0; r < H; r++) trial[r][branch.idx] = pl[r];
+      }
+      const sRows = branch.isRow ? [branch.idx] : undefined;
+      const sCols = branch.isRow ? undefined : [branch.idx];
+      if (dfs(trial, W, H, rowClues, colClues, sRows, sCols)) {
+        for (let rr = 0; rr < H; rr++) g[rr].set(trial[rr]);
+        return true;
+      }
+    }
+    return false;
+  }
   const [r, c] = pickCell(g, W, H);
   if (r < 0) return true;
   for (let v = 1; v >= 0; v--) {
     if (budget <= 0 || dfsNodes >= dfsNodeCap) return false;
     const trial = cloneGrid(g);
     trial[r][c] = v;
-    if (dfs(trial, W, H, rowClues, colClues)) {
+    if (dfs(trial, W, H, rowClues, colClues, [r], [c])) {
       for (let rr = 0; rr < H; rr++) g[rr].set(trial[rr]);
       return true;
     }
@@ -303,8 +506,8 @@ function solvePuzzle(text: string): string {
     colClues.push(nums.length === 1 && nums[0] === 0 ? [] : nums);
   }
   const area = W * H;
-  budget = 500000 + area * 120;
-  dfsNodeCap = 1500 + area;
+  budget = 1500000 + area * 200;
+  dfsNodeCap = 3000 + area;
   const g: Grid = [];
   for (let r = 0; r < H; r++) {
     const row = new Int8Array(W);
